@@ -1,0 +1,11 @@
+[Unit]
+Description=tuf-fan-control temperature driven fan controller
+After=power-profiles-daemon.service tuf-fan-control.service
+
+[Service]
+ExecStart=/usr/local/bin/tuf-fan-control daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

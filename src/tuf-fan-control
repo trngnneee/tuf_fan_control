@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+# ------------------------------------------------------------------------------
+# tuf-fan-control - fan control for ASUS TUF Gaming F15 (FX506HC/FX506HCB)
+#
+# Adapted from asus-fan-control by Dominik Salvet
+# https://github.com/dominiksalvet/asus-fan-control (MIT)
+#
+# The original tool programs fan temperature thresholds into the embedded
+# controller through acpi_call (\_SB.PCI0.LPCB.EC0.WRAM). Newer TUF models like
+# the FX506HC do not expose that, but the mainline asus-wmi driver does expose:
+#   * platform_profile        quiet / balanced / performance  (= Fn+F5)
+#   * hwmon pwm1_enable       0 = fans at full speed, 2 = firmware auto
+#   * hwmon fan1/fan2_input   CPU / GPU fan RPM
+# This tool builds on those: it persists a fan profile, offers full-speed
+# boost, and a small daemon emulates the original "temperature thresholds"
+# idea by switching profile/boost as the CPU/GPU heat up (with hysteresis).
+# ------------------------------------------------------------------------------
+
+import curses
+import glob
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections import deque
+
+VERSION = "1.0.0"
+
+CONFIG_DIR = "/etc/tuf-fan-control"
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+WMI_DIR = "/sys/devices/platform/asus-nb-wmi"
+PROFILE_PATH = "/sys/firmware/acpi/platform_profile"
+PROFILE_CHOICES_PATH = "/sys/firmware/acpi/platform_profile_choices"
+ACAD_PATH = "/sys/class/power_supply/ACAD/online"
+MODEL_PATH = "/sys/class/dmi/id/product_name"
+
+PROFILES = ["quiet", "balanced", "performance"]
+# power-profiles-daemon owns platform_profile when running; map our names
+PPD_NAMES = {"quiet": "power-saver", "balanced": "balanced",
+             "performance": "performance"}
+
+DEFAULT_CONFIG = {
+    "profile": "balanced",       # profile applied at boot / resume
+    "boost": False,              # force fans to full speed
+    "auto": {                    # daemon: temperature driven control
+        "enabled": False,
+        "perf_temp": 80,         # >= this -> performance profile
+        "boost_temp": 92,        # >= this -> full-speed fans
+        "hysteresis": 8,         # drop this many degrees before stepping back
+        "interval": 2,           # seconds between checks
+    },
+}
+
+HELP = """USAGE:
+  tuf-fan-control [tui]                  interactive dashboard (default on a tty)
+  tuf-fan-control status [--json]        print temperatures, fans and mode
+  tuf-fan-control profile [quiet|balanced|performance]
+  tuf-fan-control boost [on|off]         full-speed fans (root)
+  tuf-fan-control auto [on|off]          temperature driven daemon toggle (root)
+  tuf-fan-control apply                  apply stored config (used at boot)
+  tuf-fan-control daemon                 run the temperature driven controller
+  tuf-fan-control model-info | help | about"""
+
+
+# ------------------------------------------------------------------------------
+# HARDWARE
+# ------------------------------------------------------------------------------
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def find_hwmon(name):
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        if read(os.path.join(d, "name")) == name:
+            return d
+    return None
+
+
+class Hardware:
+    def __init__(self):
+        self.asus = find_hwmon("asus")
+        self.coretemp = find_hwmon("coretemp")
+        self.nvidia_pci = self._find_nvidia()
+        self.has_ppd = (shutil.which("powerprofilesctl") is not None and
+                        subprocess.run(["systemctl", "is-active", "-q",
+                                        "power-profiles-daemon"]).returncode == 0)
+        self._gpu_cache = (0.0, None)
+
+    @staticmethod
+    def _find_nvidia():
+        for d in glob.glob("/sys/bus/pci/devices/*"):
+            if read(d + "/vendor") == "0x10de" and \
+                    (read(d + "/class") or "").startswith("0x03"):
+                return d
+        return None
+
+    # -- sensors ---------------------------------------------------------------
+    def cpu_temps(self):
+        """(package, [core temps]) in degrees C."""
+        if not self.coretemp:
+            return None, []
+        pkg, cores = None, []
+        for lbl in sorted(glob.glob(self.coretemp + "/temp*_label")):
+            name = read(lbl, "")
+            val = read(lbl.replace("_label", "_input"))
+            if val is None:
+                continue
+            t = int(val) / 1000
+            if name.startswith("Package"):
+                pkg = t
+            elif name.startswith("Core"):
+                cores.append(t)
+        return pkg, cores
+
+    def gpu_state(self):
+        """'active' / 'suspended' / None. Never wake a sleeping dGPU."""
+        if not self.nvidia_pci:
+            return None
+        return read(self.nvidia_pci + "/power/runtime_status")
+
+    def gpu_temp(self):
+        """dGPU temperature, only queried if the GPU is already awake
+        (calling nvidia-smi on a suspended GPU wakes it and drains battery)."""
+        if self.gpu_state() != "active" or not shutil.which("nvidia-smi"):
+            return None
+        now = time.monotonic()
+        if now - self._gpu_cache[0] < 3:
+            return self._gpu_cache[1]
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=temperature.gpu",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2).stdout.strip()
+            val = float(out.splitlines()[0])
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            val = None
+        self._gpu_cache = (now, val)
+        return val
+
+    def fans(self):
+        """[(label, rpm)]"""
+        res = []
+        if self.asus:
+            for i in (1, 2):
+                rpm = read(f"{self.asus}/fan{i}_input")
+                if rpm is not None:
+                    label = read(f"{self.asus}/fan{i}_label", f"fan{i}")
+                    res.append((label.replace("_fan", "").upper(), int(rpm)))
+        return res
+
+    def on_ac(self):
+        return read(ACAD_PATH) == "1"
+
+    # -- controls --------------------------------------------------------------
+    def profile(self):
+        return read(PROFILE_PATH)
+
+    def profile_choices(self):
+        return (read(PROFILE_CHOICES_PATH) or " ".join(PROFILES)).split()
+
+    def set_profile(self, name):
+        if name not in self.profile_choices():
+            raise ValueError(f"invalid profile {name}")
+        if self.has_ppd:
+            # go through the daemon so it does not fight us (no root needed)
+            subprocess.run(["powerprofilesctl", "set", PPD_NAMES[name]],
+                           check=True, capture_output=True)
+        else:
+            write(PROFILE_PATH, name)
+
+    def boost(self):
+        if not self.asus:
+            return None
+        return read(self.asus + "/pwm1_enable") == "0"
+
+    def set_boost(self, on):
+        if not self.asus:
+            raise RuntimeError("asus hwmon interface not found")
+        write(self.asus + "/pwm1_enable", 0 if on else 2)
+
+
+# ------------------------------------------------------------------------------
+# CONFIG
+# ------------------------------------------------------------------------------
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        with open(CONFIG_PATH) as f:
+            data = json.load(f)
+        auto = data.pop("auto", {})
+        cfg.update({k: v for k, v in data.items() if k in cfg})
+        cfg["auto"].update({k: v for k, v in auto.items() if k in cfg["auto"]})
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def need_root():
+    if os.geteuid() != 0:
+        sys.exit("root permissions needed (try: sudo tuf-fan-control ...)")
+
+
+def daemon_restart():
+    subprocess.run(["systemctl", "restart", "tuf-fan-control-auto.service"],
+                   capture_output=True)
+
+
+# ------------------------------------------------------------------------------
+# AUTO CONTROLLER (daemon)
+# ------------------------------------------------------------------------------
+
+class AutoController:
+    """Temperature thresholds with hysteresis - the spirit of the original
+    asus-fan-control temps, implemented in userspace on top of the profiles."""
+
+    def __init__(self, hw, cfg):
+        self.hw, self.cfg = hw, cfg
+        self.level = 0  # 0 = user base profile, 1 = performance, 2 = boost
+
+    def hottest(self):
+        pkg, cores = self.hw.cpu_temps()
+        temps = [t for t in [pkg, self.hw.gpu_temp()] + cores if t is not None]
+        return max(temps) if temps else None
+
+    def step(self):
+        a = self.cfg["auto"]
+        t = self.hottest()
+        if t is None:
+            return
+        hyst = a["hysteresis"]
+        if t >= a["boost_temp"] or \
+                (self.level == 2 and t > a["boost_temp"] - hyst):
+            level = 2
+        elif t >= a["perf_temp"] or \
+                (self.level >= 1 and t > a["perf_temp"] - hyst):
+            level = 1
+        else:
+            level = 0
+        if level != self.level:
+            self.apply(level)
+
+    def apply(self, level):
+        self.level = level
+        base = self.cfg["profile"]
+        self.hw.set_profile("performance" if level >= 1 else base)
+        self.hw.set_boost(level == 2 or self.cfg["boost"])
+        print(f"level {level}: profile={self.hw.profile()} "
+              f"boost={self.hw.boost()}", flush=True)
+
+    def run(self):
+        stop = []
+        signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+        signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+        self.apply(0)
+        while not stop:
+            try:
+                self.step()
+            except Exception as e:  # keep the daemon alive on sysfs hiccups
+                print(f"error: {e}", file=sys.stderr, flush=True)
+            time.sleep(self.cfg["auto"]["interval"])
+        self.apply(0)  # restore user settings on exit
+
+
+# ------------------------------------------------------------------------------
+# TERMINAL UI
+# ------------------------------------------------------------------------------
+
+SPARK = " ▁▂▃▄▅▆▇█"
+FAN_FRAMES = ["◐", "◓", "◑", "◒"]
+FAN_MAX_RPM = 6000
+HISTORY = 120
+
+
+class TUI:
+    MENU = ["Fan profile", "Full-speed boost", "Auto control",
+            "  Performance at", "  Boost at", "  Hysteresis",
+            "Save as default", "Quit"]
+
+    def __init__(self, scr, hw):
+        self.scr, self.hw = scr, hw
+        self.cfg = load_config()
+        self.sel = 0
+        self.msg, self.msg_t = "", 0
+        self.hist_cpu = deque(maxlen=HISTORY)
+        self.hist_gpu = deque(maxlen=HISTORY)
+        self.tick = 0
+        self.root = os.geteuid() == 0
+
+    # -- helpers ---------------------------------------------------------------
+    def flash(self, text, err=False):
+        self.msg, self.msg_t, self.msg_err = text, time.monotonic(), err
+
+    def run_privileged(self, args):
+        """Run ourselves with sudo, temporarily leaving curses for the
+        password prompt if needed."""
+        if self.root:
+            cmd = [sys.executable, os.path.abspath(__file__)] + args
+        else:
+            cmd = ["sudo", sys.executable, os.path.abspath(__file__)] + args
+        if not self.root and subprocess.run(["sudo", "-n", "true"],
+                                            capture_output=True).returncode:
+            curses.def_prog_mode()
+            curses.endwin()
+            print(f"\nroot needed for: tuf-fan-control {' '.join(args)}")
+            r = subprocess.run(cmd)
+            curses.reset_prog_mode()
+            self.scr.clear()
+        else:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode:
+            self.flash(f"failed: {' '.join(args)}", err=True)
+            return False
+        return True
+
+    def color(self, temp):
+        if temp is None:
+            return curses.color_pair(5)
+        if temp >= 85:
+            return curses.color_pair(3) | curses.A_BOLD
+        if temp >= 70:
+            return curses.color_pair(2)
+        return curses.color_pair(1)
+
+    def bar(self, y, x, width, frac, attr):
+        frac = max(0.0, min(1.0, frac))
+        full = frac * width
+        n = int(full)
+        idx = int((full - n) * 8)
+        part = " ▏▎▍▌▋▊▉"[idx] if n < width and idx else ""
+        s = "█" * n + part
+        self.put(y, x, s.ljust(width)[:width], attr)
+        # faint track
+        if len(s) < width:
+            self.put(y, x + len(s), "·" * (width - len(s)), curses.color_pair(5))
+
+    def spark(self, y, x, width, data, attr, lo=30, hi=100):
+        vals = list(data)[-width:]
+        s = ""
+        for v in vals:
+            if v is None:
+                s += " "
+            else:
+                i = int((v - lo) / (hi - lo) * (len(SPARK) - 1))
+                s += SPARK[max(0, min(len(SPARK) - 1, i))]
+        self.put(y, x, s.rjust(width), attr)
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and 0 <= x < w:
+            try:
+                self.scr.addstr(y, x, text[:max(0, w - x - 1)], attr)
+            except curses.error:
+                pass
+
+    def box(self, y, x, h, w, title):
+        b = curses.color_pair(6)
+        self.put(y, x, "╭" + "─" * (w - 2) + "╮", b)
+        for i in range(1, h - 1):
+            self.put(y + i, x, "│", b)
+            self.put(y + i, x + w - 1, "│", b)
+        self.put(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", b)
+        self.put(y, x + 2, f" {title} ", curses.color_pair(4) | curses.A_BOLD)
+
+    # -- drawing ---------------------------------------------------------------
+    def draw(self):
+        s = self.scr
+        s.erase()
+        H, W = s.getmaxyx()
+        if H < 25 or W < 60:
+            self.put(0, 0, f"Terminal too small ({W}x{H}), need 60x25. "
+                     "q to quit")
+            s.refresh()
+            return
+
+        hw = self.hw
+        pkg, cores = hw.cpu_temps()
+        gpu = hw.gpu_temp()
+        gstate = hw.gpu_state()
+        self.hist_cpu.append(pkg)
+        self.hist_gpu.append(gpu)
+        prof = hw.profile()
+        boost = hw.boost()
+        ac = hw.on_ac()
+
+        # header
+        title = " TUF FAN CONTROL "
+        model = (read(MODEL_PATH) or "").split("_")[0]
+        self.put(0, 0, " " * (W - 1), curses.color_pair(7))
+        self.put(0, 1, title, curses.color_pair(7) | curses.A_BOLD)
+        right = f"{'⚡ AC' if ac else '🔋 BAT'}  {time.strftime('%H:%M:%S')} "
+        if W >= 80:
+            right = f"{model}  " + right
+        self.put(0, max(len(title) + 2, W - len(right) - 1), right,
+                 curses.color_pair(7))
+
+        cw = W - 2
+        # --- temperatures
+        self.box(2, 1, 7, cw, "Temperatures")
+        bw = max(10, cw - 18)
+        self.put(3, 3, "CPU", curses.A_BOLD)
+        self.put(3, 8, f"{pkg:5.1f}°C" if pkg else "   n/a", self.color(pkg))
+        self.bar(3, 17, bw, ((pkg or 0) - 30) / 70, self.color(pkg))
+        self.put(4, 3, "GPU", curses.A_BOLD)
+        if gpu is not None:
+            self.put(4, 8, f"{gpu:5.1f}°C", self.color(gpu))
+            self.bar(4, 17, bw, (gpu - 30) / 70, self.color(gpu))
+        else:
+            self.put(4, 8, "  sleep" if gstate == "suspended" else "   n/a",
+                     curses.color_pair(5))
+            self.put(4, 17, "dGPU in power-saving (not woken)",
+                     curses.color_pair(5))
+        if cores:
+            self.put(5, 3, "cores", curses.color_pair(5))
+            x = 9
+            for t in cores:
+                self.put(5, x, f"{t:3.0f}", self.color(t))
+                x += 4
+        self.put(6, 3, "hist", curses.color_pair(5))
+        self.spark(6, 9, cw - 12, self.hist_cpu, curses.color_pair(4))
+        self.put(7, 3, "gpu", curses.color_pair(5))
+        self.spark(7, 9, cw - 12, self.hist_gpu, curses.color_pair(8))
+
+        # --- fans
+        self.box(9, 1, 4, cw, "Fans")
+        for i, (label, rpm) in enumerate(hw.fans()):
+            spin = FAN_FRAMES[self.tick % 4] if rpm else "○"
+            attr = curses.color_pair(3) if boost else curses.color_pair(4)
+            self.put(10 + i, 3, f"{spin} {label:<3}", curses.A_BOLD)
+            self.put(10 + i, 10, f"{rpm:5d} rpm", attr)
+            self.bar(10 + i, 21, bw - 4, rpm / FAN_MAX_RPM, attr)
+
+        # --- controls menu
+        top = 13
+        mh = len(self.MENU) + 2
+        self.box(top, 1, mh, cw, "Controls  ↑↓ select · ←→/enter change")
+        a = self.cfg["auto"]
+        values = [
+            self.profile_widget(prof),
+            ("● ON  full speed" if boost else "○ off  firmware auto",
+             curses.color_pair(3) | curses.A_BOLD if boost else 0),
+            (("● ON" if a["enabled"] else "○ off") +
+             f"   ≥{a['perf_temp']}° perf · ≥{a['boost_temp']}° boost",
+             curses.color_pair(1) | curses.A_BOLD if a["enabled"] else 0),
+            (f"◂ {a['perf_temp']}°C ▸", 0),
+            (f"◂ {a['boost_temp']}°C ▸", 0),
+            (f"◂ {a['hysteresis']}°C ▸", 0),
+            (f"boot: {self.cfg['profile']}, boost {'on' if self.cfg['boost'] else 'off'}",
+             curses.color_pair(5)),
+            ("", 0),
+        ]
+        for i, label in enumerate(self.MENU):
+            y = top + 1 + i
+            selected = i == self.sel
+            attr = curses.color_pair(9) | curses.A_BOLD if selected else 0
+            self.put(y, 3, ("▶ " if selected else "  ") + label.ljust(18), attr)
+            v = values[i]
+            if isinstance(v, list):
+                x = 23
+                for text, at in v:
+                    self.put(y, x, text, at)
+                    x += len(text) + 1
+            else:
+                self.put(y, 24, v[0], v[1])
+
+        # footer
+        fy = top + mh
+        if self.msg and time.monotonic() - self.msg_t < 4:
+            self.put(fy, 2, self.msg,
+                     curses.color_pair(3 if self.msg_err else 1) | curses.A_BOLD)
+        keys = " q quit  1/2/3 profile  b boost  a auto  s save "
+        self.put(H - 1, 0, keys.ljust(W - 1), curses.color_pair(7))
+        if not self.root and W >= 80:
+            self.put(H - 1, W - 22, " sudo asked if needed ", curses.color_pair(7))
+        s.refresh()
+
+    def profile_widget(self, current):
+        out = []
+        narrow = self.scr.getmaxyx()[1] < 80
+        icons = {"quiet": "◌ quiet", "balanced": "◍ balanced",
+                 "performance": "● perf" if narrow else "● performance"}
+        for p in PROFILES:
+            if p == current:
+                out.append((f"[{icons[p]}]", curses.color_pair(9) | curses.A_BOLD))
+            else:
+                out.append((f" {icons[p]} ", curses.color_pair(5)))
+        return out
+
+    # -- actions ---------------------------------------------------------------
+    def set_profile(self, name):
+        try:
+            self.hw.set_profile(name)
+            self.flash(f"profile → {name}")
+        except (OSError, subprocess.CalledProcessError):
+            if self.run_privileged(["profile", name]):
+                self.flash(f"profile → {name}")
+
+    def cycle_profile(self, d):
+        cur = self.hw.profile()
+        i = PROFILES.index(cur) if cur in PROFILES else 1
+        self.set_profile(PROFILES[(i + d) % len(PROFILES)])
+
+    def toggle_boost(self):
+        on = not self.hw.boost()
+        if self.run_privileged(["boost", "on" if on else "off", "--no-save"]):
+            self.flash("full-speed boost " + ("ON" if on else "off"))
+
+    def toggle_auto(self):
+        on = not self.cfg["auto"]["enabled"]
+        if self.run_privileged(["auto", "on" if on else "off"]):
+            self.cfg = load_config()
+            self.flash("auto control " + ("enabled" if on else "disabled"))
+
+    def adjust(self, key, d, lo, hi):
+        a = self.cfg["auto"]
+        a[key] = max(lo, min(hi, a[key] + d))
+        if a["boost_temp"] < a["perf_temp"]:
+            a["boost_temp"] = a["perf_temp"]
+        self.flash("press s to save thresholds")
+
+    def save(self):
+        self.cfg["profile"] = self.hw.profile() or self.cfg["profile"]
+        self.cfg["boost"] = bool(self.hw.boost())
+        a = self.cfg["auto"]
+        args = ["save", self.cfg["profile"], "on" if self.cfg["boost"] else "off",
+                str(a["perf_temp"]), str(a["boost_temp"]), str(a["hysteresis"])]
+        if self.run_privileged(args):
+            self.flash(f"saved to {CONFIG_PATH}")
+
+    def activate(self, d):
+        """Change the selected item; d = -1 / +1 for arrows, 0 for enter."""
+        i = self.sel
+        if i == 0:
+            self.cycle_profile(d or 1)
+        elif i == 1:
+            self.toggle_boost()
+        elif i == 2:
+            self.toggle_auto()
+        elif i == 3:
+            self.adjust("perf_temp", (d or 1) * 1, 50, 100)
+        elif i == 4:
+            self.adjust("boost_temp", (d or 1) * 1, 50, 105)
+        elif i == 5:
+            self.adjust("hysteresis", (d or 1), 2, 20)
+        elif i == 6 and d == 0:
+            self.save()
+        elif i == 7 and d == 0:
+            return False
+        return True
+
+    # -- main loop -------------------------------------------------------------
+    def run(self):
+        curses.curs_set(0)
+        curses.use_default_colors()
+        pairs = [(curses.COLOR_GREEN, -1), (curses.COLOR_YELLOW, -1),
+                 (curses.COLOR_RED, -1), (curses.COLOR_CYAN, -1),
+                 (8 if curses.COLORS > 8 else curses.COLOR_WHITE, -1),
+                 (curses.COLOR_BLUE, -1),
+                 (curses.COLOR_BLACK, curses.COLOR_CYAN),
+                 (curses.COLOR_MAGENTA, -1),
+                 (curses.COLOR_BLACK, curses.COLOR_YELLOW)]
+        for i, (fg, bg) in enumerate(pairs, 1):
+            curses.init_pair(i, fg, bg)
+        self.scr.timeout(1000)
+        self.scr.keypad(True)
+        while True:
+            self.draw()
+            self.tick += 1
+            k = self.scr.getch()
+            if k in (ord("q"), ord("Q")):
+                break
+            elif k in (curses.KEY_UP, ord("k")):
+                self.sel = (self.sel - 1) % len(self.MENU)
+            elif k in (curses.KEY_DOWN, ord("j")):
+                self.sel = (self.sel + 1) % len(self.MENU)
+            elif k in (curses.KEY_LEFT, ord("h")):
+                self.activate(-1)
+            elif k in (curses.KEY_RIGHT, ord("l")):
+                self.activate(1)
+            elif k in (10, 13, curses.KEY_ENTER, ord(" ")):
+                if not self.activate(0):
+                    break
+            elif k in (ord("1"), ord("2"), ord("3")):
+                self.set_profile(PROFILES[k - ord("1")])
+            elif k == ord("b"):
+                self.toggle_boost()
+            elif k == ord("a"):
+                self.toggle_auto()
+            elif k == ord("s"):
+                self.save()
+
+
+# ------------------------------------------------------------------------------
+# CLI
+# ------------------------------------------------------------------------------
+
+def cmd_status(hw, as_json):
+    pkg, cores = hw.cpu_temps()
+    data = {
+        "model": read(MODEL_PATH),
+        "profile": hw.profile(),
+        "boost": hw.boost(),
+        "ac": hw.on_ac(),
+        "cpu_temp": pkg,
+        "core_temps": cores,
+        "gpu_state": hw.gpu_state(),
+        "gpu_temp": hw.gpu_temp(),
+        "fans": dict(hw.fans()),
+        "config": load_config(),
+    }
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    print(f"profile  {data['profile']}")
+    print(f"boost    {'on' if data['boost'] else 'off'}")
+    print(f"cpu      {pkg:.0f}°C" if pkg is not None else "cpu      n/a")
+    g = data["gpu_temp"]
+    print(f"gpu      {g:.0f}°C" if g is not None else f"gpu      {data['gpu_state']}")
+    for k, v in data["fans"].items():
+        print(f"fan {k:<4} {v} rpm")
+    print(f"auto     {'on' if data['config']['auto']['enabled'] else 'off'}")
+
+
+def cmd_apply(hw):
+    cfg = load_config()
+    hw.set_profile(cfg["profile"])
+    hw.set_boost(cfg["boost"])
+
+
+def main(argv):
+    hw = Hardware()
+    if not hw.asus or not os.path.exists(PROFILE_PATH):
+        sys.exit("asus-nb-wmi interface not found (is the asus_nb_wmi module "
+                 "loaded?)")
+    cmd = argv[0] if argv else ("tui" if sys.stdout.isatty() else "status")
+    args = argv[1:]
+
+    if cmd == "tui":
+        curses.wrapper(lambda scr: TUI(scr, hw).run())
+    elif cmd == "status":
+        cmd_status(hw, "--json" in args)
+    elif cmd == "profile":
+        if not args:
+            print(hw.profile())
+        else:
+            hw.set_profile(args[0])
+            if os.geteuid() == 0:
+                cfg = load_config()
+                cfg["profile"] = args[0]
+                save_config(cfg)
+    elif cmd == "boost":
+        if not args:
+            print("on" if hw.boost() else "off")
+            return
+        need_root()
+        if args[0] not in ("on", "off"):
+            sys.exit(f"invalid argument {args[0]}")
+        hw.set_boost(args[0] == "on")
+        if "--no-save" not in args:
+            cfg = load_config()
+            cfg["boost"] = args[0] == "on"
+            save_config(cfg)
+    elif cmd == "auto":
+        cfg = load_config()
+        if not args:
+            print("on" if cfg["auto"]["enabled"] else "off")
+            return
+        need_root()
+        on = args[0] == "on"
+        cfg["auto"]["enabled"] = on
+        save_config(cfg)
+        subprocess.run(["systemctl", "enable" if on else "disable", "--now",
+                        "tuf-fan-control-auto.service"], capture_output=True)
+        if not on:
+            cmd_apply(hw)
+    elif cmd == "save":  # internal: used by the TUI
+        need_root()
+        profile, boost, perf, bst, hyst = args
+        cfg = load_config()
+        cfg["profile"], cfg["boost"] = profile, boost == "on"
+        cfg["auto"].update(perf_temp=int(perf), boost_temp=int(bst),
+                           hysteresis=int(hyst))
+        save_config(cfg)
+        if cfg["auto"]["enabled"]:
+            daemon_restart()
+    elif cmd == "apply":
+        need_root()
+        cmd_apply(hw)
+    elif cmd == "daemon":
+        need_root()
+        AutoController(hw, load_config()).run()
+    elif cmd == "model-info":
+        print(f"name     {read(MODEL_PATH)}")
+        print(f"hwmon    {hw.asus}")
+        print(f"profiles {' '.join(hw.profile_choices())}")
+        print(f"ppd      {'yes' if hw.has_ppd else 'no'}")
+        print(f"dgpu     {hw.nvidia_pci}")
+    elif cmd == "help":
+        print(HELP)
+    elif cmd == "about":
+        print(f"tuf-fan-control {VERSION}\nFan control for ASUS TUF F15 on "
+              "Linux\nBased on asus-fan-control by Dominik Salvet")
+    else:
+        sys.exit(f"invalid argument {cmd}\n\n{HELP}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        sys.exit(f"error: {e}")

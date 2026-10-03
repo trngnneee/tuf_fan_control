@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply stored tuf-fan-control fan profile
+After=multi-user.target power-profiles-daemon.service suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tuf-fan-control apply
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
