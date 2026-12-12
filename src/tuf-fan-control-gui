@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+# ------------------------------------------------------------------------------
+# tuf-fan-control-gui - GNOME window for tuf-fan-control
+#
+# Live temperature / fan charts and the same controls as the `tfc` dashboard.
+# Hardware and config code is reused from the tuf-fan-control script next to
+# this file; root actions run that script through pkexec (polkit dialog).
+# ------------------------------------------------------------------------------
+
+import os
+import sys
+import threading
+import time
+from collections import deque
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk  # noqa: E402
+
+APP_ID = "io.github.tuffancontrol.TufFanControl"
+TFC_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        "tuf-fan-control")
+HISTORY = 300  # 1 s samples = 5 minutes, kept in memory only
+
+# chart series colours (light, dark): CPU blue, GPU orange - CVD-checked pair
+SERIES = [("#257de0", "#338ced"), ("#f47230", "#e76624")]
+
+
+def load_tfc():
+    sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
+    loader = SourceFileLoader("tfc", TFC_PATH)
+    mod = module_from_spec(spec_from_loader("tfc", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def to_y(v, lo, hi, top, height):
+    """Pixel y of value v on a lo..hi axis drawn from top to top+height."""
+    f = max(0.0, min(1.0, (v - lo) / (hi - lo)))
+    return top + height * (1 - f)
+
+
+def self_test():
+    assert to_y(30, 30, 100, 0, 70) == 70
+    assert to_y(100, 30, 100, 0, 70) == 0
+    assert to_y(200, 30, 100, 0, 70) == 0
+    assert to_y(0, 30, 100, 0, 70) == 70
+    assert to_y(65, 30, 100, 10, 70) == 45
+    print("self-test ok")
+
+
+def series_color(i, alpha=1.0):
+    return rgba(SERIES[i % len(SERIES)][Adw.StyleManager.get_default()
+                                        .get_dark()], alpha)
+
+
+def series_hex(i):
+    return SERIES[i % len(SERIES)][Adw.StyleManager.get_default().get_dark()]
+
+
+def rgba(spec, alpha=1.0):
+    c = Gdk.RGBA()
+    c.parse(spec)
+    c.alpha = alpha
+    return c
+
+
+def ink(widget, alpha):
+    """The widget's text colour at the given opacity (follows light/dark)."""
+    c = widget.get_color().copy()
+    c.alpha *= alpha
+    return c
+
+
+def pt(x, y):
+    return Graphene.Point().init(x, y)
+
+
+def stroke(snap, build, color, width=1.0, dash=None):
+    """build(path_builder) adds the geometry; stroke it with round joins."""
+    b = Gsk.PathBuilder.new()
+    build(b)
+    st = Gsk.Stroke.new(width)
+    st.set_line_join(Gsk.LineJoin.ROUND)
+    st.set_line_cap(Gsk.LineCap.ROUND)
+    if dash:
+        st.set_dash(dash)
+    snap.append_stroke(b.to_path(), st, color)
+
+
+def hline(snap, x0, x1, y, color, dash=None):
+    stroke(snap, lambda b: (b.move_to(x0, y), b.line_to(x1, y)), color, 1, dash)
+
+
+def draw_text(widget, snap, text, x, y, alpha=0.6, align=0.0):
+    """Small text; align 0 = left, 0.5 = centre, 1 = right of x."""
+    lay = widget.create_pango_layout(None)
+    lay.set_markup(f"<small>{text}</small>", -1)
+    w, _h = lay.get_pixel_size()
+    snap.save()
+    snap.translate(pt(x - w * align, y))
+    snap.append_layout(lay, ink(widget, alpha))
+    snap.restore()
+
+
+def temp_status(t):
+    """(label, style class) - same thresholds as the TUI colours."""
+    if t is None:
+        return "", "dim-label"
+    if t >= 85:
+        return "● Hot", "error"
+    if t >= 70:
+        return "● Warm", "warning"
+    return "● Normal", "success"
+
+
+# ------------------------------------------------------------------------------
+# Charts
+# ------------------------------------------------------------------------------
+
+class Chart(Gtk.Widget):
+    """Line chart of the last HISTORY samples, newest at the right."""
+    PAD_L, PAD_R, PAD_T, PAD_B = 40, 8, 10, 22
+
+    def __init__(self, lo, hi, ticks, tick_fmt, fmt, series, marks=None,
+                 height=170):
+        super().__init__(hexpand=True, height_request=height)
+        self.lo, self.hi, self.ticks = lo, hi, ticks
+        self.tick_fmt, self.fmt = tick_fmt, fmt
+        self.series = series      # [(name, deque)], colour = index
+        self.marks = marks or (lambda: [])  # -> [(value, label)] dashed lines
+        self.hover = None
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", lambda c, x, y: self.set_hover(x))
+        motion.connect("leave", lambda c: self.set_hover(None))
+        self.add_controller(motion)
+        self.set_has_tooltip(True)
+        self.connect("query-tooltip", self.on_tooltip)
+
+    def set_hover(self, x):
+        self.hover = x
+        self.queue_draw()
+
+    def geometry(self):
+        w, h = self.get_width(), self.get_height()
+        x0, x1 = self.PAD_L, w - self.PAD_R
+        return x0, x1, self.PAD_T, h - self.PAD_T - self.PAD_B, \
+            (x1 - x0) / (HISTORY - 1)
+
+    def index_at(self, x):
+        """(sample index, seconds ago) under pixel x, or (None, None)."""
+        x0, x1, _, _, step = self.geometry()
+        n = len(self.series[0][1]) if self.series else 0
+        if x is None or not x0 <= x <= x1 or not n:
+            return None, None
+        ago = round((x1 - x) / step)
+        return (n - 1 - ago, ago) if ago < n else (None, None)
+
+    def on_tooltip(self, _w, x, _y, _kb, tip):
+        i, ago = self.index_at(x)
+        if i is None:
+            return False
+        lines = [f"{ago} s ago" if ago else "now"]
+        lines += [f"{name}  {self.fmt(data[i])}" for name, data in self.series]
+        tip.set_text("\n".join(lines))
+        return True
+
+    def do_snapshot(self, snap):
+        x0, x1, top, ph, step = self.geometry()
+        if x1 <= x0 or ph <= 0:
+            return
+
+        def y_of(v):
+            return to_y(v, self.lo, self.hi, top, ph)
+
+        # recessive grid and tick labels
+        for t in self.ticks:
+            y = round(y_of(t)) + 0.5
+            hline(snap, x0, x1, y, ink(self, 0.10))
+            draw_text(self, snap, self.tick_fmt(t), x0 - 6, y - 8, align=1)
+        draw_text(self, snap, "−5 min", x0, top + ph + 4)
+        draw_text(self, snap, "now", x1, top + ph + 4, align=1)
+
+        # reference lines (auto control thresholds)
+        for v, label in self.marks():
+            y = round(y_of(v)) + 0.5
+            hline(snap, x0, x1, y, ink(self, 0.45), dash=[4, 4])
+            draw_text(self, snap, label, x1 - 4, y - 17, alpha=0.7, align=1)
+
+        # series: 2px lines, gaps where a value is missing (e.g. dGPU asleep)
+        for ci, (_name, data) in enumerate(self.series):
+            n = len(data)
+
+            def build(b, data=data, n=n):
+                pen = False
+                for i, v in enumerate(data):
+                    if v is None:
+                        pen = False
+                        continue
+                    x, y = x1 - (n - 1 - i) * step, y_of(v)
+                    (b.line_to if pen else b.move_to)(x, y)
+                    pen = True
+            if any(v is not None for v in data):
+                stroke(snap, build, series_color(ci), 2)
+
+        # hover crosshair + markers (values are in the tooltip)
+        i, ago = self.index_at(self.hover)
+        if i is not None:
+            x = round(x1 - ago * step) + 0.5
+            stroke(snap, lambda b: (b.move_to(x, top), b.line_to(x, top + ph)),
+                   ink(self, 0.35))
+            for ci, (_name, data) in enumerate(self.series):
+                if data[i] is not None:
+                    b = Gsk.PathBuilder.new()
+                    b.add_circle(pt(x, y_of(data[i])), 4)
+                    snap.append_fill(b.to_path(), Gsk.FillRule.WINDING,
+                                     series_color(ci))
+
+
+class CoreBars(Gtk.Widget):
+    """One bar per CPU core, 30..100 °C, value above each bar."""
+
+    def __init__(self):
+        super().__init__(hexpand=True, height_request=110)
+        self.cores = []
+
+    def do_snapshot(self, snap):
+        n, w, h = len(self.cores), self.get_width(), self.get_height()
+        gap = 8
+        bw = min(44, (w - gap * (n - 1)) / n) if n else 0
+        top, base = 20, h - 20
+        if bw < 2 or base <= top:  # not laid out yet / too small to draw
+            return
+        x = (w - (bw * n + gap * (n - 1))) / 2
+        snap.append_color(ink(self, 0.25), Graphene.Rect().init(
+            x, base, bw * n + gap * (n - 1), 1))
+        for i, t in enumerate(self.cores):
+            y = to_y(t, 30, 100, top, base - top)
+            r = min(4, bw / 2, base - y)
+            corner, square = Graphene.Size().init(r, r), \
+                Graphene.Size().init(0, 0)
+            # rounded top, square end on the baseline
+            bar = Gsk.RoundedRect()  # init() on a temporary returns freed memory
+            bar.init(Graphene.Rect().init(x, y, bw, base - y),
+                     corner, corner, square, square)
+            b = Gsk.PathBuilder.new()
+            b.add_rounded_rect(bar)
+            snap.append_fill(b.to_path(), Gsk.FillRule.WINDING,
+                             series_color(0))
+            draw_text(self, snap, f"{t:.0f}°", x + bw / 2, y - 18, alpha=0.9,
+                      align=0.5)
+            draw_text(self, snap, f"C{i}", x + bw / 2, base + 3, align=0.5)
+            x += bw + gap
+
+
+# ------------------------------------------------------------------------------
+# Window
+# ------------------------------------------------------------------------------
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, tfc, hw):
+        super().__init__(application=app, title="TUF Fan Control",
+                         default_width=780, default_height=980)
+        self.tfc, self.hw = tfc, hw
+        self.cfg = tfc.load_config()
+        self.busy = 0        # privileged commands in flight
+        self.syncing = False  # True while we set controls from a sample
+        self.model = (tfc.read(tfc.MODEL_PATH) or "").split("_")[0]
+
+        self.hist_temp = [("CPU", deque(maxlen=HISTORY)),
+                          ("GPU", deque(maxlen=HISTORY))]
+        self.fan_names = [label for label, _ in hw.fans()]
+        self.hist_fan = [(n, deque(maxlen=HISTORY)) for n in self.fan_names]
+
+        self.title = Adw.WindowTitle(title="TUF Fan Control",
+                                     subtitle=self.model)
+        header = Adw.HeaderBar(title_widget=self.title)
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(header)
+        self.set_content(view)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                       margin_top=18, margin_bottom=24, margin_start=18,
+                       margin_end=18)
+        self.toasts.set_child(Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            child=Adw.Clamp(maximum_size=900, child=body)))
+
+        # stat tiles
+        tiles = Gtk.Grid(column_spacing=12, row_spacing=12,
+                         column_homogeneous=True)
+        names = ["CPU", "GPU"] + [f"{n} fan" for n in self.fan_names]
+        self.tiles = [self.tile(n) for n in names]
+        for i, t in enumerate(self.tiles):
+            tiles.attach(t[0], i, 0, 1, 1)
+        body.append(tiles)
+
+        # charts
+        a = self.cfg["auto"]
+        self.temp_chart = Chart(
+            30, 100, [40, 60, 80, 100], lambda t: f"{t}°",
+            lambda v: "—" if v is None else f"{v:.0f} °C", self.hist_temp,
+            marks=lambda: [(a["perf_temp"], f"perf {a['perf_temp']}°"),
+                           (a["boost_temp"], f"full speed {a['boost_temp']}°")])
+        self.temp_legend = Gtk.Label(xalign=1, hexpand=True,
+                                     css_classes=["numeric"])
+        body.append(self.card("Temperature", self.temp_legend,
+                              self.temp_chart))
+
+        self.fan_chart = Chart(
+            0, tfc.FAN_MAX_RPM, [0, 2000, 4000, 6000],
+            lambda t: f"{t // 1000}k" if t else "0",
+            lambda v: "—" if v is None else f"{v} rpm", self.hist_fan,
+            height=140)
+        self.fan_legend = Gtk.Label(xalign=1, hexpand=True,
+                                    css_classes=["numeric"])
+        body.append(self.card("Fans", self.fan_legend, self.fan_chart))
+
+        self.cores = CoreBars()
+        body.append(self.card("CPU cores", Gtk.Label(hexpand=True),
+                              self.cores))
+
+        # controls (same actions as the TUI)
+        ctl = Adw.PreferencesGroup(title="Fan control")
+        self.profile = Adw.ToggleGroup(valign=Gtk.Align.CENTER)
+        for p in tfc.PROFILES:
+            self.profile.add(Adw.Toggle(name=p, label=p.capitalize()))
+        self.profile.connect("notify::active-name", self.on_profile)
+        row = Adw.ActionRow(title="Fan profile", subtitle="Same as Fn+F5")
+        row.add_suffix(self.profile)
+        ctl.add(row)
+        self.boost_row = Adw.SwitchRow(
+            title="Full-speed fans", subtitle="Force both fans to maximum")
+        self.boost_row.connect("notify::active", self.on_boost)
+        ctl.add(self.boost_row)
+        self.auto_row = Adw.SwitchRow(
+            title="Auto control",
+            subtitle="Raise profile / fans as temperature climbs")
+        self.auto_row.set_active(a["enabled"])
+        self.auto_row.connect("notify::active", self.on_auto)
+        ctl.add(self.auto_row)
+        body.append(ctl)
+
+        save = Gtk.Button(label="Save as default", valign=Gtk.Align.CENTER,
+                          css_classes=["suggested-action"])
+        save.connect("clicked", self.on_save)
+        thr = Adw.PreferencesGroup(
+            title="Auto control thresholds", header_suffix=save,
+            description="Saved with the current profile and fan mode; "
+                        "applied at boot and by auto control.")
+        self.spins = {}
+        for key, title, sub, lo, hi in [
+                ("perf_temp", "Performance at (°C)",
+                 "Switch to the Performance profile", 50, 100),
+                ("boost_temp", "Full speed at (°C)",
+                 "Force both fans to maximum", 50, 105),
+                ("hysteresis", "Hysteresis (°C)",
+                 "Cool down this much before stepping back", 2, 20)]:
+            spin = Adw.SpinRow.new_with_range(lo, hi, 1)
+            spin.set_title(title)
+            spin.set_subtitle(sub)
+            spin.set_value(a[key])
+            spin.connect("notify::value", self.on_threshold, key)
+            self.spins[key] = spin
+            thr.add(spin)
+        body.append(thr)
+
+    # -- building blocks -------------------------------------------------------
+    @staticmethod
+    def tile(name):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
+                      css_classes=["card"])
+        kw = dict(xalign=0, margin_start=14, margin_end=14)
+        box.append(Gtk.Label(label=name, margin_top=12,
+                             css_classes=["caption-heading", "dim-label"], **kw))
+        value = Gtk.Label(label="—", css_classes=["title-1", "numeric"], **kw)
+        note = Gtk.Label(label="", margin_bottom=12, css_classes=["caption"],
+                         **kw)
+        box.append(value)
+        box.append(note)
+        return box, value, note
+
+    @staticmethod
+    def card(title, legend, chart):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      css_classes=["card"])
+        head = Gtk.Box(spacing=12, margin_top=12, margin_start=14,
+                       margin_end=14)
+        head.append(Gtk.Label(label=title, xalign=0, css_classes=["heading"]))
+        head.append(legend)
+        box.append(head)
+        chart.set_margin_start(8)
+        chart.set_margin_end(14)
+        chart.set_margin_bottom(10)
+        box.append(chart)
+        return box
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text),
+                                        timeout=3))
+
+    @staticmethod
+    def legend(names, values, fmt):
+        return "   ".join(
+            f'<span foreground="{series_hex(i)}">●</span> {n}  <b>{fmt(v)}</b>'
+            for i, (n, v) in enumerate(zip(names, values)))
+
+    # -- live data -------------------------------------------------------------
+    def sampler(self):
+        hw = self.hw
+        while True:
+            try:
+                pkg, cores = hw.cpu_temps()
+                s = dict(cpu=pkg, cores=cores, gpu=hw.gpu_temp(),
+                         gpu_state=hw.gpu_state(), fans=dict(hw.fans()),
+                         profile=hw.profile(), boost=hw.boost(), ac=hw.on_ac())
+            except Exception as e:  # keep sampling through sysfs hiccups
+                print(f"sample error: {e}", file=sys.stderr, flush=True)
+            else:
+                GLib.idle_add(self.on_sample, s)
+            time.sleep(1)
+
+    def on_sample(self, s):
+        self.hist_temp[0][1].append(s["cpu"])
+        self.hist_temp[1][1].append(s["gpu"])
+        fans = [s["fans"].get(n) for n in self.fan_names]
+        for (_, data), rpm in zip(self.hist_fan, fans):
+            data.append(rpm)
+
+        self.title.set_subtitle(
+            f"{self.model} · {'AC power' if s['ac'] else 'On battery'}")
+        for (_, value, note), t in zip(self.tiles[:2], (s["cpu"], s["gpu"])):
+            value.set_label("—" if t is None else f"{t:.0f}°C")
+            text, cls = temp_status(t)
+            note.set_label(text)
+            note.set_css_classes(["caption", cls])
+        if s["gpu"] is None:
+            self.tiles[1][2].set_label(
+                "Sleeping, not woken" if s["gpu_state"] == "suspended"
+                else "Not available")
+        for (_, value, note), rpm in zip(self.tiles[2:], fans):
+            value.set_label("—" if rpm is None else f"{rpm}")
+            note.set_label("rpm · full speed" if s["boost"] else "rpm")
+            note.set_css_classes(["caption", "dim-label"])
+
+        self.temp_legend.set_markup(self.legend(
+            ["CPU", "GPU"], [s["cpu"], s["gpu"]],
+            lambda v: "sleep" if v is None else f"{v:.0f}°C"))
+        self.fan_legend.set_markup(self.legend(
+            self.fan_names, fans, lambda v: "—" if v is None else f"{v} rpm"))
+        self.cores.cores = s["cores"]
+        for w in (self.temp_chart, self.fan_chart, self.cores):
+            w.queue_draw()
+
+        if not self.busy:  # don't fight a pending password dialog
+            self.syncing = True
+            try:
+                if s["profile"] in self.tfc.PROFILES:
+                    self.profile.set_active_name(s["profile"])
+                self.boost_row.set_active(bool(s["boost"]))
+                self.auto_row.set_active(self.cfg["auto"]["enabled"])
+            finally:
+                self.syncing = False
+        return GLib.SOURCE_REMOVE
+
+    # -- actions ---------------------------------------------------------------
+    def run_privileged(self, args, ok_msg=None, on_ok=None):
+        """Run `tuf-fan-control ARGS` as root via pkexec without blocking."""
+        try:
+            proc = Gio.Subprocess.new(
+                ["pkexec", TFC_PATH] + args,
+                Gio.SubprocessFlags.STDOUT_SILENCE |
+                Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            self.toast(f"Failed: {e.message}")
+            return
+        self.busy += 1
+        proc.communicate_utf8_async(None, None, self.on_privileged_done,
+                                    (args, ok_msg, on_ok))
+
+    def on_privileged_done(self, proc, res, data):
+        args, ok_msg, on_ok = data
+        self.busy -= 1
+        try:
+            _, _, err = proc.communicate_utf8_finish(res)
+        except GLib.Error as e:
+            self.toast(f"Failed: {e.message}")
+            return
+        code = proc.get_exit_status()
+        if code == 0:
+            if on_ok:
+                on_ok()
+            if ok_msg:
+                self.toast(ok_msg)
+        elif code == 126:  # password dialog dismissed
+            self.toast("Cancelled")
+        else:
+            lines = (err or "").strip().splitlines()
+            self.toast("Failed: " + (lines[-1] if lines else " ".join(args)))
+
+    def on_profile(self, group, _pspec):
+        name = group.get_active_name()
+        if self.syncing or not name:
+            return
+        try:
+            self.hw.set_profile(name)  # via power-profiles-daemon, no root
+        except (OSError, ValueError, self.tfc.subprocess.CalledProcessError):
+            self.run_privileged(["profile", name])
+
+    def on_boost(self, row, _pspec):
+        if not self.syncing:
+            self.run_privileged(
+                ["boost", "on" if row.get_active() else "off", "--no-save"])
+
+    def on_auto(self, row, _pspec):
+        if self.syncing:
+            return
+        on = row.get_active()
+
+        def done():
+            self.cfg["auto"]["enabled"] = on
+        self.run_privileged(["auto", "on" if on else "off"],
+                            f"Auto control {'enabled' if on else 'disabled'}",
+                            done)
+
+    def on_threshold(self, spin, _pspec, key):
+        a = self.cfg["auto"]
+        a[key] = int(spin.get_value())
+        if a["boost_temp"] < a["perf_temp"]:  # same rule as the TUI
+            a["boost_temp"] = a["perf_temp"]
+            self.spins["boost_temp"].set_value(a["boost_temp"])
+        self.temp_chart.queue_draw()
+
+    def on_save(self, _button):
+        a = self.cfg["auto"]
+        self.cfg["profile"] = self.hw.profile() or self.cfg["profile"]
+        self.cfg["boost"] = bool(self.hw.boost())
+        self.run_privileged(
+            ["save", self.cfg["profile"], "on" if self.cfg["boost"] else "off",
+             str(a["perf_temp"]), str(a["boost_temp"]), str(a["hysteresis"])],
+            "Saved as default")
+
+
+def main():
+    if "--self-test" in sys.argv:
+        self_test()
+        return
+    tfc = load_tfc()
+    hw = tfc.Hardware()
+    # shortcut: exits with a terminal message only; a launcher click shows nothing
+    if not hw.asus or not os.path.exists(tfc.PROFILE_PATH):
+        sys.exit("asus-nb-wmi interface not found (is the asus_nb_wmi module "
+                 "loaded?)")
+    Gtk.Window.set_default_icon_name(APP_ID)
+    app = Adw.Application(application_id=APP_ID)
+
+    def activate(app):
+        win = app.get_active_window()
+        if not win:
+            win = Window(app, tfc, hw)
+            threading.Thread(target=win.sampler, daemon=True).start()
+        win.present()
+    app.connect("activate", activate)
+    app.run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    main()

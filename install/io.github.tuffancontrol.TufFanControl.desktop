@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TUF Fan Control
+Comment=Temperatures, fan speeds and fan profiles for ASUS TUF F15
+Exec=/usr/local/bin/tuf-fan-control-gui
+Icon=io.github.tuffancontrol.TufFanControl
+Terminal=false
+Categories=System;Monitor;
+Keywords=fan;temperature;cooling;asus;tuf;
+StartupNotify=true

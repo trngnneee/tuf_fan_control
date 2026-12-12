@@ -76,12 +76,12 @@ firmware supports, so this version uses that instead.
   `platform_profile` and an `asus` hwmon may work too)
 - Linux with the `asus_nb_wmi` module loaded (mainline)
 - Python 3, systemd
-- Optional: `power-profiles-daemon`, `nvidia-smi`
+- Optional: `power-profiles-daemon`, `nvidia-smi`, GTK 4 + libadwaita (desktop app)
 
 ## Install
 
 ```sh
-sudo ./install.sh      # /usr/local/bin/tuf-fan-control (+ `tfc` alias) and the boot/resume service
+sudo ./install.sh      # /usr/local/bin/tuf-fan-control (+ `tfc` alias), the desktop app and the boot/resume service
 sudo ./uninstall.sh    # removes everything except /etc/tuf-fan-control
 ```
 
@@ -112,10 +112,20 @@ tfc model-info | help | about
 When an action needs root, the dashboard steps aside for the sudo password
 prompt and then comes back.
 
+### Desktop app
+
+Open **TUF Fan Control** from the app grid (or run `tuf-fan-control-gui`) for a
+GNOME window with live temperature and fan charts (last 5 minutes, not stored),
+per-core CPU temperatures and the same controls as the dashboard. Actions that
+need root ask for your password through the system dialog; it is remembered for
+a few minutes. Needs GTK 4 and libadwaita (preinstalled on Ubuntu GNOME).
+
 ## Files
 
 ```
 src/tuf-fan-control                    the tool (single Python file)
+src/tuf-fan-control-gui                desktop app (GTK 4 / libadwaita)
+install/io.github.tuffancontrol.*      app launcher, icon and polkit rule
 install/tuf-fan-control.service        applies saved config at boot/resume
 install/tuf-fan-control-auto.service   auto control daemon
 install.sh / uninstall.sh
