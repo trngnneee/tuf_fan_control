@@ -9,5 +9,6 @@ rm -f /usr/local/bin/tuf-fan-control /usr/local/bin/tfc \
       /usr/share/polkit-1/actions/io.github.tuffancontrol.TufFanControl.policy \
       /etc/systemd/system/tuf-fan-control.service \
       /etc/systemd/system/tuf-fan-control-auto.service
+touch -c /usr/local/share/icons/hicolor
 systemctl daemon-reload
 echo 'removed (config kept in /etc/tuf-fan-control)'
